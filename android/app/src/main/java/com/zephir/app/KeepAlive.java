@@ -134,7 +134,7 @@ public class KeepAlive extends Service {
             @Override
             public void onAvailable(Network network) {
                 wake.acquire(15_000);
-                MainActivity.runJs("window.zephirWake&&zephirWake()");
+                MainActivity.runJs("window.zephirReconnect&&zephirReconnect()");
             }
         };
         getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(netCallback, new Handler(Looper.getMainLooper()));

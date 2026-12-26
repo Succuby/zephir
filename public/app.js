@@ -83,21 +83,7 @@ function emit(event, payload) {
 const isAndroid = /Android/i.test(navigator.userAgent);
 const inApp = /ZephirApp/i.test(navigator.userAgent);
 
-// The Android app keeps this page connected off screen and rings for us.
-const native = window.ZephirNative || null;
-const onScreen = () => document.visibilityState === 'visible' && (!native || native.isForeground());
-
-/** Only the chat's name goes to the phone's notification, never the message. */
-function alertMessage(conv) {
-  if (native && !(onScreen() && S.active === conv.id)) native.notify(conv.id, convTitle(conv));
-}
-function shown() {
-  if (!onScreen() || !S.active) return;
-  native?.clear(S.active);
-  ackVisible();
-}
-window.zephirShown = shown;
-window.zephirWake = () => { if (S.socket && !S.socket.connected) S.socket.connect(); };
+// The Android app rings by itself (android/app/src/main/assets/alerts.js); a tap opens the chat.
 window.zephirOpen = (id) => { if (S.convs.has(id)) openConv(id); };
 
 // ---------------------------------------------------------------------------
@@ -283,7 +269,6 @@ function connect(openConvId) {
     if (want && S.convs.has(want)) openConv(want); else renderChat();
     openConvId = null;
     renderSide();
-    native?.ready();
   });
   socket.on('msg', (m) => addMessage(m));
   socket.on('timer', ({ id, convId, readAt, expiresAt }) => {
@@ -381,8 +366,6 @@ async function addMessage(w, { quiet = false, missed = false } = {}) {
     S.unread.set(m.convId, (S.unread.get(m.convId) || 0) + 1);
     if (!quiet) renderSide();
   }
-  // Opening the app shows waiting messages as badges; no need to ring for those.
-  if (isNew && (!quiet || missed || !onScreen())) alertMessage(conv);
   updateTitle();
 }
 
@@ -394,14 +377,13 @@ function dropMessage(convId, id) {
   m.text = ''; m.file = null;
   box.delete(id);
   S.seen.delete(id);
-  if (box.size === 0) native?.clear(convId);
   document.getElementById(`m-${id}`)?.remove();
   if (S.active === convId && box.size === 0) renderChat();
 }
 
 function ackVisible() {
   const c = S.convs.get(S.active);
-  if (!c || c.type !== 'dm' || !onScreen()) return;
+  if (!c || c.type !== 'dm' || document.visibilityState !== 'visible') return;
   const ids = [...S.msgs.get(c.id).values()]
     .filter((m) => m.senderId !== S.me.id && m.readAt === null && !S.acked.has(m.id) && !m.error)
     .map((m) => m.id);
@@ -409,7 +391,7 @@ function ackVisible() {
   ids.forEach((id) => S.acked.add(id));
   emit('read', { ids }).catch(() => ids.forEach((id) => S.acked.delete(id)));
 }
-document.addEventListener('visibilitychange', shown);
+document.addEventListener('visibilitychange', ackVisible);
 
 function ttlText(m, now = Date.now()) {
   if (m.expiresAt === null || m.expiresAt === undefined) return m.senderId === S.me.id ? 'UNREAD' : 'NEW';
@@ -484,7 +466,6 @@ function renderSide() {
 function openConv(id) {
   S.active = id;
   S.unread.delete(id);
-  if (onScreen()) native?.clear(id);
   $('#layout')?.classList.add('in-chat');
   renderSide();
   renderChat();

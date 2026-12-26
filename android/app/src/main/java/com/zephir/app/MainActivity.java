@@ -29,6 +29,7 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -41,6 +42,12 @@ import android.window.OnBackInvokedDispatcher;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -71,6 +78,8 @@ public class MainActivity extends Activity {
     private static WebView web;
     private static MainActivity current;
     private static volatile boolean foreground;
+    private static boolean connected;    // the page has logged in to its server
+    private static boolean retryPending;
 
     private ValueCallback<Uri[]> fileCallback;
     private SharedPreferences prefs;
@@ -100,6 +109,7 @@ public class MainActivity extends Activity {
             else if (server != null) web.loadUrl(server + "/");
             else showSetup(null);
         }
+        askNotify(); // right away, whatever the server does
     }
 
     private void applyInsets(View v) {
@@ -149,6 +159,7 @@ public class MainActivity extends Activity {
         if (web == null) return;
         WebView w = web;
         web = null;
+        connected = false;
         if (w.getParent() != null) ((ViewGroup) w.getParent()).removeView(w);
         w.stopLoading();
         w.clearCache(true);
@@ -177,23 +188,25 @@ public class MainActivity extends Activity {
 
         /** The page is logged in and connected: start listening in the background. */
         @JavascriptInterface
-        public void ready() { MAIN.post(() -> { if (current != null && foreground) current.enableBackground(); }); }
+        public void ready() { MAIN.post(() -> { connected = true; if (current != null && foreground) current.enableBackground(); }); }
     }
 
     private void enableBackground() {
-        if (KeepAlive.canNotify(this)) {
-            KeepAlive.start(this);
-            askBattery();
-        } else if (Build.VERSION.SDK_INT >= 33 && !prefs.getBoolean("askedNotify", false)) {
-            prefs.edit().putBoolean("askedNotify", true).apply();
-            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, ASK_NOTIFY);
-        }
+        if (!KeepAlive.canNotify(this)) return;
+        KeepAlive.start(this);
+        askBattery();
+    }
+
+    /** Android shows this at most twice; after that it returns "denied" without a prompt. */
+    private void askNotify() {
+        if (Build.VERSION.SDK_INT < 33 || KeepAlive.canNotify(this)) return;
+        requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, ASK_NOTIFY);
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
-        if (requestCode == ASK_NOTIFY && KeepAlive.canNotify(this)) enableBackground();
+        if (requestCode == ASK_NOTIFY && connected) enableBackground();
     }
 
     /** Asked once: without this, many phones cut the connection after a while. */
@@ -210,7 +223,8 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         foreground = true;
-        runJs("window.zephirShown&&zephirShown()");
+        runJs("window.zephirResumed&&zephirResumed()");
+        if (connected) enableBackground(); // e.g. alerts were just allowed in Settings
     }
 
     @Override
@@ -219,11 +233,52 @@ public class MainActivity extends Activity {
         super.onPause();
     }
 
+    private static WebResourceResponse withAlerts(Context app, String url) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(15_000);
+            c.setReadTimeout(15_000);
+            c.setUseCaches(false);
+            c.setInstanceFollowRedirects(false);
+            if (c.getResponseCode() != 200) return null;
+            ByteArrayOutputStream js = new ByteArrayOutputStream();
+            try (InputStream in = c.getInputStream()) { copy(in, js); }
+            try (InputStream in = app.getAssets().open("alerts.js")) { copy(in, js); }
+            return new WebResourceResponse("application/javascript", "utf-8", new ByteArrayInputStream(js.toByteArray()));
+        } catch (IOException e) {
+            return null; // let the page load it normally
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    private static void copy(InputStream in, ByteArrayOutputStream out) throws IOException {
+        byte[] buf = new byte[8192];
+        for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+    }
+
+    private static void noServer(WebView view) {
+        if (view != web) return;
+        connected = false;
+        if (current != null) {
+            current.showSetup("No Zephir server answered at " + current.prefs.getString("server", "that address")
+                    + ". Check that the host PC is on and Zephir is running. If its address changed, open a new invite link.");
+        } else if (!retryPending) {
+            // Off screen (e.g. phone just booted, no network yet): keep trying.
+            retryPending = true;
+            MAIN.postDelayed(() -> {
+                retryPending = false;
+                if (web == view && current == null && !connected) view.loadUrl(prefs(view.getContext()).getString("server", "") + "/");
+            }, 30_000);
+        }
+    }
+
     private static WebView buildWebView(Context app) {
         SharedPreferences prefs = prefs(app);
         WebView w = new WebView(new MutableContextWrapper(app));
         w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false); // stay connected off screen
-        w.addJavascriptInterface(new Bridge(app), "ZephirNative");
+        w.addJavascriptInterface(new Bridge(app), "ZephirAlerts");
         w.setBackgroundColor(Color.BLACK);
         WebSettings s = w.getSettings();
         s.setJavaScriptEnabled(true);           // required: encryption runs in the page
@@ -234,7 +289,7 @@ public class MainActivity extends Activity {
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         s.setSupportMultipleWindows(false);
         s.setGeolocationEnabled(false);
-        s.setUserAgentString(s.getUserAgentString() + " ZephirApp/0.1.1");
+        s.setUserAgentString(s.getUserAgentString() + " ZephirApp/0.1.2");
         if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(false); // don't send visited URLs to Google
         CookieManager.getInstance().setAcceptCookie(false);
         WebView.setWebContentsDebuggingEnabled(false);
@@ -252,13 +307,24 @@ public class MainActivity extends Activity {
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
-                if (!req.isForMainFrame()) return;
-                if (current == null) {
-                    // Off screen (e.g. phone just booted, no network yet): keep trying.
-                    MAIN.postDelayed(() -> { if (web == view && current == null) view.loadUrl(prefs.getString("server", "") + "/"); }, 30_000);
-                } else {
-                    current.showSetup("Can't reach " + prefs.getString("server", "the server") + ". Is the host PC on and Zephir running?");
-                }
+                if (req.isForMainFrame()) noServer(view);
+            }
+
+            /** Something answered, but is it Zephir? The host may be off, or its address used by another app. */
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                view.evaluateJavascript("/Zephir/.test(document.title)", ok -> {
+                    if (view == web && "false".equals(ok)) noServer(view);
+                });
+            }
+
+            /** Add our alert code to the page, so it does not depend on the server's version. */
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
+                String url = req.getUrl().toString();
+                String server = prefs.getString("server", null);
+                if (server == null || !url.equals(server + "/socket.io/socket.io.min.js")) return null;
+                return withAlerts(app, url);
             }
 
             @Override
@@ -431,6 +497,13 @@ public class MainActivity extends Activity {
             Button retry = button("RETRY " + Uri.parse(server).getHost());
             retry.setOnClickListener(v -> { hideSetup(); web.loadUrl(server + "/"); });
             box.addView(retry);
+        }
+        if (!KeepAlive.canNotify(this)) {
+            box.addView(space(10));
+            Button alerts = button("TURN ON ALERTS");
+            alerts.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())));
+            box.addView(alerts);
         }
 
         setupView = box;
