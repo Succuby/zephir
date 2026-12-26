@@ -10,8 +10,10 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.Color;
+import android.media.AudioAttributes;
 import android.net.ConnectivityManager;
 import android.net.Network;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -30,7 +32,9 @@ public class KeepAlive extends Service {
     static final String EXTRA_CONV = "conv";
     private static final String ACTION_QUIT = "com.zephir.app.QUIT";
     private static final String CH_LINK = "connection";
-    private static final String CH_MSG = "messages";
+    // Android fixes a channel's sound when it is created: a new sound needs a new id.
+    private static final String CH_MSG = "messages-2";
+    private static final String CH_MSG_OLD = "messages";
     private static final int ID_LINK = 1;
     private static final int ID_MSG = 2; // one per chat, told apart by tag
     private static final int GREEN = Color.rgb(0, 255, 102);
@@ -63,9 +67,15 @@ public class KeepAlive extends Service {
         link.setShowBadge(false);
         NotificationChannel msg = new NotificationChannel(CH_MSG, "New messages", NotificationManager.IMPORTANCE_HIGH);
         msg.setDescription("Sound and vibration for new messages");
+        // Our own sound: the phone's default may be set to "None".
+        msg.setSound(Uri.parse("android.resource://" + c.getPackageName() + "/raw/message"),
+                new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
         msg.enableVibration(true);
         msg.enableLights(true);
         msg.setLightColor(GREEN);
+        manager(c).deleteNotificationChannel(CH_MSG_OLD);
         manager(c).createNotificationChannel(link);
         manager(c).createNotificationChannel(msg);
     }

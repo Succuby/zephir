@@ -289,7 +289,7 @@ public class MainActivity extends Activity {
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         s.setSupportMultipleWindows(false);
         s.setGeolocationEnabled(false);
-        s.setUserAgentString(s.getUserAgentString() + " ZephirApp/0.1.2");
+        s.setUserAgentString(s.getUserAgentString() + " ZephirApp/0.1.3");
         if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(false); // don't send visited URLs to Google
         CookieManager.getInstance().setAcceptCookie(false);
         WebView.setWebContentsDebuggingEnabled(false);
