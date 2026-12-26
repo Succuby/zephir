@@ -197,5 +197,6 @@ test('nothing but account data is on disk', async () => {
   const files = fs.readdirSync(dir);
   assert.deepEqual(files.sort(), ['state.json']);
   const text = fs.readFileSync(path.join(dir, 'state.json'), 'utf8');
-  assert.ok(!text.includes('hello') && !text.includes('gm'));
+  // whole JSON strings: random base64 keys can contain 'gm' by chance
+  assert.ok(!text.includes('hello') && !text.includes('"gm"'));
 });

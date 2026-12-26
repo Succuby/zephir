@@ -27,11 +27,48 @@ function run(bin, args, timeout = 20_000) {
   });
 }
 
+const SHARED_PATH = '/zephir';
+const slotUrl = (host, port, path) => `https://${host}${port === 443 ? '' : `:${port}`}${path}`;
+
+/**
+ * Pick where on this PC's public address Zephir goes. Returns { port, path } or null.
+ *
+ * path '' is a whole port of our own. When every Funnel port is taken by other
+ * apps, share one that is ALREADY public, under /zephir, without touching the
+ * other app's route. Funnel is switched on per port, so a port that is only
+ * served inside the tailnet is never used: that would publish the other app.
+ */
+export function pickSlot(cfg, host, target, saved = {}) {
+  const inUse = (port) => !!(cfg.TCP?.[String(port)] || cfg.Web?.[`${host}:${port}`]);
+  const isPublic = (port) => !!cfg.AllowFunnel?.[`${host}:${port}`];
+  const proxyAt = (port, path) => cfg.Web?.[`${host}:${port}`]?.Handlers?.[path || '/']?.Proxy || null;
+  const taken = (port, path) => !!cfg.Web?.[`${host}:${port}`]?.Handlers?.[path || '/'];
+  const ours = (port, path) => isPublic(port) && proxyAt(port, path) === target;
+  const usable = (port, path) => {
+    if (!inUse(port)) return true;
+    if (!isPublic(port)) return false;
+    return ours(port, path) || (path !== '' && !taken(port, path));
+  };
+
+  // Same place as last time, so links already sent out keep working.
+  if (FUNNEL_PORTS.includes(saved.port) && usable(saved.port, saved.path || '')) return { port: saved.port, path: saved.path || '' };
+  for (const path of ['', SHARED_PATH]) for (const port of FUNNEL_PORTS) if (ours(port, path)) return { port, path };
+  for (const port of FUNNEL_PORTS) if (!inUse(port)) return { port, path: '' };
+  for (const port of [...FUNNEL_PORTS].reverse()) if (usable(port, SHARED_PATH)) return { port, path: SHARED_PATH };
+  return null;
+}
+
+async function serveConfig(bin) {
+  const serve = await run(bin, ['serve', 'status', '--json']);
+  if (!serve.ok) return null;
+  try { return JSON.parse(serve.stdout || '{}') || {}; } catch { return null; }
+}
+
 /**
  * Start (or reuse) a Funnel to http://127.0.0.1:<localPort>.
- * Returns { ok, url?, error?, help? } - never throws.
+ * Returns { ok, url?, origin?, port?, path?, error?, help? } - never throws.
  */
-export async function startFunnel(localPort, { preferredPort } = {}) {
+export async function startFunnel(localPort, saved = {}) {
   const bin = findTailscale();
   const target = `http://127.0.0.1:${localPort}`;
 
@@ -47,31 +84,19 @@ export async function startFunnel(localPort, { preferredPort } = {}) {
   const host = String(status.Self.DNSName || '').replace(/\.$/, '');
   if (!host) return { ok: false, error: 'NO_MAGICDNS', help: 'Turn on MagicDNS and HTTPS certificates in the Tailscale admin console.' };
 
-  // What is this machine already serving?
-  const serve = await run(bin, ['serve', 'status', '--json']);
-  let cfg = {};
-  try { cfg = JSON.parse(serve.stdout || '{}') || {}; } catch { cfg = {}; }
-  const web = cfg.Web || {};
-  const proxyFor = (port) => {
-    const handlers = web[`${host}:${port}`]?.Handlers || {};
-    return handlers['/']?.Proxy || null;
-  };
-
-  const order = preferredPort ? [preferredPort, ...FUNNEL_PORTS.filter((p) => p !== preferredPort)] : FUNNEL_PORTS;
-  let chosen = null;
-  for (const p of order) {
-    const existing = proxyFor(p);
-    if (existing === target || existing === `http://localhost:${localPort}`) { chosen = p; break; }
-    if (!existing && !cfg.TCP?.[String(p)]) { chosen = p; break; }
-  }
-  if (!chosen) {
-    return { ok: false, error: 'NO_FREE_FUNNEL_PORT', help: 'Funnel ports 443, 8443 and 10000 are all used by other apps on this PC.' };
+  // Without knowing what is already served we could overwrite another app: stop.
+  const cfg = await serveConfig(bin);
+  if (!cfg) return { ok: false, error: 'TAILSCALE_STATUS', help: 'Could not read what Tailscale is already sharing on this PC. Try again.' };
+  const slot = pickSlot(cfg, host, target, saved);
+  if (!slot) {
+    return { ok: false, error: 'NO_FREE_FUNNEL_PORT', help: 'Funnel ports 443, 8443 and 10000 are all used by other apps on this PC, and none can be shared.' };
   }
 
-  const res = await run(bin, ['funnel', '--bg', '--yes', `--https=${chosen}`, target], 45_000);
+  const args = [`--https=${slot.port}`, ...(slot.path ? [`--set-path=${slot.path}`] : []), target];
+  const res = await run(bin, ['funnel', '--bg', '--yes', ...args], 45_000);
   if (!res.ok) {
     // Older CLIs have no --yes.
-    const retry = await run(bin, ['funnel', '--bg', `--https=${chosen}`, target], 45_000);
+    const retry = await run(bin, ['funnel', '--bg', ...args], 45_000);
     if (!retry.ok) {
       const text = `${res.stderr}\n${res.stdout}\n${retry.stderr}\n${retry.stdout}`;
       const link = text.match(/https:\/\/login\.tailscale\.com\/\S+/)?.[0];
@@ -84,11 +109,19 @@ export async function startFunnel(localPort, { preferredPort } = {}) {
       };
     }
   }
-  const url = chosen === 443 ? `https://${host}` : `https://${host}:${chosen}`;
-  return { ok: true, url, port: chosen, bin };
+  return { ok: true, url: slotUrl(host, slot.port, slot.path), origin: slotUrl(host, slot.port, ''), ...slot, host, target, bin };
 }
 
+/** Is our route still there? Another app on the same port may have removed it. */
+export async function funnelAlive(info) {
+  const cfg = await serveConfig(info.bin);
+  if (!cfg) return true; // can't tell: leave it alone
+  const key = `${info.host}:${info.port}`;
+  return !!cfg.AllowFunnel?.[key] && cfg.Web?.[key]?.Handlers?.[info.path || '/']?.Proxy === info.target;
+}
+
+/** Remove only Zephir's own route, never another app's on the same port. */
 export async function stopFunnel(info) {
   if (!info?.ok) return;
-  await run(info.bin, ['funnel', `--https=${info.port}`, 'off'], 10_000);
+  await run(info.bin, ['funnel', `--https=${info.port}`, `--set-path=${info.path || '/'}`, 'off'], 10_000);
 }

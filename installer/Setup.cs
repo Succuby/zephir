@@ -15,13 +15,13 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Zephir Setup")]
 [assembly: AssemblyProduct("Zephir")]
-[assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyVersion("0.1.1.0")]
 
 namespace ZephirSetup
 {
     class SetupForm : Form
     {
-        const string Version = "0.1.0";
+        const string Version = "0.1.1";
         static readonly Color Green = Color.FromArgb(0, 255, 102);
         static readonly Color Dim = Color.FromArgb(136, 136, 136);
         static readonly string InstallDir = Path.Combine(

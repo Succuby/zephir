@@ -1,7 +1,7 @@
 // Zephir server entry point.
 //
 // Two listeners, both on 127.0.0.1 only:
-//   public port (default 18840) - what Tailscale Funnel exposes to invitees
+//   public port (default 18842, or the next free one) - what Tailscale Funnel exposes to invitees
 //   owner  port (default 18841) - this PC only; the owner's own chat + setup
 //
 // Messages live only in RAM (see ephemeral.js) and are end-to-end encrypted
@@ -18,19 +18,37 @@ import QRCode from 'qrcode';
 import { Server as IOServer } from 'socket.io';
 import { authMessage, Challenges, verifySig } from './auth.js';
 import { EphemeralStore } from './ephemeral.js';
-import { startFunnel, stopFunnel } from './funnel.js';
+import { funnelAlive, startFunnel, stopFunnel } from './funnel.js';
 import { cleanSlug, State } from './state.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const APP_ROOT = path.resolve(here, '..');
 const PUBLIC_DIR = path.join(APP_ROOT, 'public');
 const MAX_ENVELOPE = 14 * 1024 * 1024;
+const DEFAULT_PUBLIC_PORT = 18842;
 const FP_LEN = 32; // hex chars of the fingerprint carried in invite links
 
 export function defaultDataDir() {
   if (process.env.ZEPHIR_DATA_DIR) return process.env.ZEPHIR_DATA_DIR;
   if (process.platform === 'win32') return path.join(process.env.APPDATA || os.homedir(), 'Zephir');
   return path.join(os.homedir(), '.zephir');
+}
+
+function listen(server, port, host) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => { server.off('error', reject); resolve(); });
+  });
+}
+
+/** Another program may already hold the port: move on instead of crashing. */
+async function listenOnFree(server, ports, host) {
+  for (const port of ports) {
+    try { await listen(server, port, host); return; } catch (e) {
+      if (e.code !== 'EADDRINUSE' && e.code !== 'EACCES') throw e;
+    }
+  }
+  await listen(server, 0, host);
 }
 
 class RateLimiter {
@@ -53,7 +71,7 @@ function clientKey(req) {
 
 export async function createZephir({
   dataDir = defaultDataDir(),
-  publicPort = 18840,
+  publicPort = null, // null = last used, else the default, else any free one
   ownerPort = 18841,
   host = '127.0.0.1',
   funnel = true,
@@ -76,7 +94,7 @@ export async function createZephir({
   const apkPath = path.join(APP_ROOT, 'Zephir.apk');
 
   let funnelInfo = { ok: false, error: 'STARTING', help: 'Starting Tailscale Funnel…' };
-  const publicUrl = () => (funnelInfo.ok ? funnelInfo.url : `http://127.0.0.1:${publicPort}`);
+  const publicUrl = () => (funnelInfo.ok ? funnelInfo.url : `http://127.0.0.1:${publicServer.address()?.port}`);
 
   let io; // set below
   const store = new EphemeralStore({
@@ -216,9 +234,15 @@ export async function createZephir({
   // Android App Links are not used (every server has its own host); the app
   // opens invite links through its zephir:// scheme instead.
 
-  const sendIndex = (req, res) => res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
-  app.get(['/j/:slug', '/g/:id'], sendIndex);
-  app.use(express.static(PUBLIC_DIR, { index: 'index.html', etag: false, lastModified: false }));
+  // Behind a shared Funnel port Zephir lives under a path (e.g. /zephir), which
+  // Tailscale strips before the request gets here. Tell the page about it.
+  const indexHtml = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
+  const sendIndex = (req, res) => {
+    const viaFunnel = !isOwnerReq(req) && funnelInfo.ok && !!req.headers['x-forwarded-host'];
+    res.type('html').send(indexHtml.replaceAll('%BASE%', viaFunnel ? funnelInfo.path : ''));
+  };
+  app.get(['/', '/index.html', '/j/:slug', '/g/:id'], sendIndex);
+  app.use(express.static(PUBLIC_DIR, { index: false, etag: false, lastModified: false }));
   app.use('/api', (req, res) => res.status(404).json({ error: 'NOT_FOUND' }));
   app.use((req, res) => res.status(404).send('Not found'));
 
@@ -230,7 +254,7 @@ export async function createZephir({
   const allowedOrigin = (origin, port) => {
     if (!origin) return true; // native WebView / same-origin fetches without Origin
     if (origin === `http://127.0.0.1:${port}` || origin === `http://localhost:${port}`) return true;
-    return funnelInfo.ok && origin === funnelInfo.url;
+    return funnelInfo.ok && origin === funnelInfo.origin;
   };
 
   io = new IOServer({
@@ -424,18 +448,42 @@ export async function createZephir({
 
   async function openFunnel() {
     if (!funnel) { funnelInfo = { ok: false, error: 'DISABLED', help: 'Funnel disabled (ZEPHIR_NO_FUNNEL).' }; return; }
-    funnelInfo = await startFunnel(publicServer.address().port, { preferredPort: config.funnelPort });
-    if (funnelInfo.ok && config.funnelPort !== funnelInfo.port) { config.funnelPort = funnelInfo.port; saveConfig(); }
+    funnelInfo = await startFunnel(publicServer.address().port, { port: config.funnelPort, path: config.funnelPath });
+    if (funnelInfo.ok && (config.funnelPort !== funnelInfo.port || (config.funnelPath || '') !== funnelInfo.path)) {
+      config.funnelPort = funnelInfo.port;
+      config.funnelPath = funnelInfo.path;
+      saveConfig();
+    }
     log(funnelInfo.ok ? `[zephir] public address: ${funnelInfo.url}` : `[zephir] funnel: ${funnelInfo.error} - ${funnelInfo.help}`);
   }
 
-  await new Promise((r) => publicServer.listen(publicPort, host, r));
-  await new Promise((r) => ownerServer.listen(ownerPort, host, r));
+  try { await listen(ownerServer, ownerPort, host); } catch (e) {
+    if (e.code === 'EADDRINUSE') throw new Error(`Port ${ownerPort} is used by another program on this PC (or Zephir is already running). Close it and start Zephir again.`);
+    throw e;
+  }
+  if (publicPort !== null) await listen(publicServer, publicPort, host);
+  else {
+    // v0.1.0 always used 18840; keep it where a Funnel link already points there.
+    const first = config.publicPort || (config.funnelPort ? 18840 : DEFAULT_PUBLIC_PORT);
+    await listenOnFree(publicServer, [first, ...Array.from({ length: 8 }, (_, i) => DEFAULT_PUBLIC_PORT + i)], host);
+    if (config.publicPort !== publicServer.address().port) { config.publicPort = publicServer.address().port; saveConfig(); }
+  }
   log(`[zephir] owner page: http://127.0.0.1:${ownerServer.address().port}`);
   await openFunnel();
 
+  // Put the public address back if Tailscale was not ready yet, or if an app
+  // sharing the port switched it off.
+  let checking = false;
+  const funnelTimer = setInterval(async () => {
+    if (checking || !funnel || funnelInfo.error === 'FUNNEL_REFUSED') return;
+    checking = true;
+    try { if (!funnelInfo.ok || !(await funnelAlive(funnelInfo))) await openFunnel(); } finally { checking = false; }
+  }, 60_000);
+  funnelTimer.unref();
+
   async function close({ wipe = true } = {}) {
     clearInterval(pruneTimer);
+    clearInterval(funnelTimer);
     if (wipe) store.stopAndWipe();
     state.saveNow();
     io.close();
@@ -460,16 +508,16 @@ if (isMain) {
     if (closing) return;
     closing = true;
     console.log('[zephir] shutting down - wiping all messages from RAM');
-    await z.close({ wipe: true });
+    await z?.close({ wipe: true });
     process.exit(0);
   };
-  z = await createZephir({
-    publicPort: Number(process.env.ZEPHIR_PUBLIC_PORT) || 18840,
+  createZephir({
+    publicPort: Number(process.env.ZEPHIR_PUBLIC_PORT) || null,
     ownerPort: Number(process.env.ZEPHIR_OWNER_PORT) || 18841,
     funnel: process.env.ZEPHIR_NO_FUNNEL !== '1',
     controlToken: process.env.ZEPHIR_CONTROL_TOKEN || null,
     onShutdown: shutdown,
-  });
+  }).then((r) => { z = r; }, (e) => { console.error(e.message); process.exit(1); });
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
   process.on('SIGHUP', shutdown);

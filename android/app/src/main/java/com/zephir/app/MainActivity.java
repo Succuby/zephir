@@ -2,7 +2,9 @@ package com.zephir.app;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
+import android.content.MutableContextWrapper;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -10,6 +12,10 @@ import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -17,6 +23,8 @@ import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -31,6 +39,8 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.window.OnBackInvokedDispatcher;
 
+import org.json.JSONObject;
+
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -38,8 +48,10 @@ import java.util.regex.Pattern;
  * Zephir for Android: a thin, locked-down shell around the Zephir web client.
  *
  * - Screenshots and the recent-apps preview are blocked (FLAG_SECURE).
- * - Nothing is cached: the WebView runs with no HTTP cache and is wiped on exit.
+ * - Nothing is cached: the WebView runs with no HTTP cache and is wiped on Quit.
  *   Messages only ever exist in the page's memory.
+ * - The page outlives this screen: KeepAlive holds the process so new messages
+ *   can ring. Quit (in the ongoing notification) ends it and wipes the page.
  * - The only thing kept on the phone is the server address (here) and this
  *   device's encryption keys (in the WebView's IndexedDB, created by the page).
  * - No VPN inside: the server is reached over its public Tailscale Funnel address.
@@ -48,10 +60,18 @@ public class MainActivity extends Activity {
     private static final int GREEN = Color.rgb(0, 255, 102);
     private static final int DIM = Color.rgb(136, 136, 136);
     private static final int PICK_FILE = 41;
+    private static final int ASK_NOTIFY = 42;
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final Pattern URL_RE = Pattern.compile("https://[^\\s\"'<>]+");
 
+    private static final Pattern INVITE_RE = Pattern.compile("/[jg]/[^/]+/?$");
+
     private FrameLayout root;
-    private WebView web;
+    // One page per process, shared by this screen and KeepAlive (main thread only).
+    private static WebView web;
+    private static MainActivity current;
+    private static volatile boolean foreground;
+
     private ValueCallback<Uri[]> fileCallback;
     private SharedPreferences prefs;
 
@@ -59,15 +79,16 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
-        prefs = getSharedPreferences("zephir", MODE_PRIVATE);
+        prefs = prefs(this);
+        current = this;
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         applyInsets(root);
         setContentView(root);
 
-        web = buildWebView();
-        root.addView(web, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        boolean running = web != null;
+        attachPage();
 
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::goBack);
@@ -75,7 +96,8 @@ public class MainActivity extends Activity {
 
         if (!handleIntent(getIntent())) {
             String server = prefs.getString("server", null);
-            if (server != null) web.loadUrl(server + "/");
+            if (running) { /* already connected in the background */ }
+            else if (server != null) web.loadUrl(server + "/");
             else showSetup(null);
         }
     }
@@ -92,8 +114,116 @@ public class MainActivity extends Activity {
         }
     }
 
-    private WebView buildWebView() {
-        WebView w = new WebView(this);
+    static SharedPreferences prefs(Context c) {
+        return c.getSharedPreferences("zephir", MODE_PRIVATE);
+    }
+
+    /** Put the page (existing or new) on this screen. */
+    private void attachPage() {
+        if (web == null) web = buildWebView(getApplicationContext());
+        ((MutableContextWrapper) web.getContext()).setBaseContext(this);
+        if (web.getParent() != null) ((ViewGroup) web.getParent()).removeView(web);
+        root.addView(web, 0, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    /** Load the chat with no screen, e.g. after a reboot. */
+    static void ensurePage(Context c) {
+        if (web != null) return;
+        String server = prefs(c).getString("server", null);
+        if (server == null) return;
+        web = buildWebView(c.getApplicationContext());
+        web.loadUrl(server + "/");
+    }
+
+    static void runJs(String js) {
+        MAIN.post(() -> { if (web != null) web.evaluateJavascript(js, null); });
+    }
+
+    /** Quit from the notification: close the screen and wipe the page. */
+    static void quit() {
+        if (current != null) current.finishAndRemoveTask();
+        else destroyPage();
+    }
+
+    private static void destroyPage() {
+        if (web == null) return;
+        WebView w = web;
+        web = null;
+        if (w.getParent() != null) ((ViewGroup) w.getParent()).removeView(w);
+        w.stopLoading();
+        w.clearCache(true);
+        w.clearFormData();
+        w.clearHistory();
+        w.destroy();
+    }
+
+    /** What the chat page may ask of the phone. */
+    private static class Bridge {
+        private final Context app;
+        Bridge(Context app) { this.app = app; }
+
+        @JavascriptInterface
+        public boolean isForeground() { return foreground; }
+
+        @JavascriptInterface
+        public void notify(String convId, String title) {
+            if (convId == null || convId.length() > 100) return;
+            String t = title == null ? "Zephir" : title.substring(0, Math.min(title.length(), 80));
+            KeepAlive.notifyMessage(app, convId, t);
+        }
+
+        @JavascriptInterface
+        public void clear(String convId) { if (convId != null) KeepAlive.clearMessage(app, convId); }
+
+        /** The page is logged in and connected: start listening in the background. */
+        @JavascriptInterface
+        public void ready() { MAIN.post(() -> { if (current != null && foreground) current.enableBackground(); }); }
+    }
+
+    private void enableBackground() {
+        if (KeepAlive.canNotify(this)) {
+            KeepAlive.start(this);
+            askBattery();
+        } else if (Build.VERSION.SDK_INT >= 33 && !prefs.getBoolean("askedNotify", false)) {
+            prefs.edit().putBoolean("askedNotify", true).apply();
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, ASK_NOTIFY);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == ASK_NOTIFY && KeepAlive.canNotify(this)) enableBackground();
+    }
+
+    /** Asked once: without this, many phones cut the connection after a while. */
+    private void askBattery() {
+        if (prefs.getBoolean("askedBattery", false)) return;
+        prefs.edit().putBoolean("askedBattery", true).apply();
+        if (getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName())) return;
+        try {
+            startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName())));
+        } catch (ActivityNotFoundException ignored) { }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        foreground = true;
+        runJs("window.zephirShown&&zephirShown()");
+    }
+
+    @Override
+    protected void onPause() {
+        foreground = false;
+        super.onPause();
+    }
+
+    private static WebView buildWebView(Context app) {
+        SharedPreferences prefs = prefs(app);
+        WebView w = new WebView(new MutableContextWrapper(app));
+        w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false); // stay connected off screen
+        w.addJavascriptInterface(new Bridge(app), "ZephirNative");
         w.setBackgroundColor(Color.BLACK);
         WebSettings s = w.getSettings();
         s.setJavaScriptEnabled(true);           // required: encryption runs in the page
@@ -104,7 +234,7 @@ public class MainActivity extends Activity {
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         s.setSupportMultipleWindows(false);
         s.setGeolocationEnabled(false);
-        s.setUserAgentString(s.getUserAgentString() + " ZephirApp/0.1.0");
+        s.setUserAgentString(s.getUserAgentString() + " ZephirApp/0.1.1");
         if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(false); // don't send visited URLs to Google
         CookieManager.getInstance().setAcceptCookie(false);
         WebView.setWebContentsDebuggingEnabled(false);
@@ -113,33 +243,51 @@ public class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 Uri u = req.getUrl();
-                if ("zephir".equals(u.getScheme())) { handleZephirUri(u); return true; }
+                if ("zephir".equals(u.getScheme())) { if (current != null) current.handleZephirUri(u); return true; }
                 String server = prefs.getString("server", null);
-                if (server != null && originOf(u).equals(server)) return false;
-                openExternally(u);
+                if (server != null && (u.toString().equals(server) || u.toString().startsWith(server + "/"))) return false;
+                if (current != null) current.openExternally(u);
                 return true;
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
-                if (req.isForMainFrame()) {
-                    showSetup("Can't reach " + prefs.getString("server", "the server") + ". Is the host PC on and Zephir running?");
+                if (!req.isForMainFrame()) return;
+                if (current == null) {
+                    // Off screen (e.g. phone just booted, no network yet): keep trying.
+                    MAIN.postDelayed(() -> { if (web == view && current == null) view.loadUrl(prefs.getString("server", "") + "/"); }, 30_000);
+                } else {
+                    current.showSetup("Can't reach " + prefs.getString("server", "the server") + ". Is the host PC on and Zephir running?");
                 }
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                if (view != web) return true;
+                destroyPage();
+                if (current != null) {
+                    current.attachPage();
+                    String server = prefs.getString("server", null);
+                    if (server != null) web.loadUrl(server + "/");
+                } else if (KeepAlive.isWanted(app)) ensurePage(app);
+                return true;
             }
         });
 
         w.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
-                if (fileCallback != null) fileCallback.onReceiveValue(null);
-                fileCallback = callback;
+                MainActivity a = current;
+                if (a == null) return false;
+                if (a.fileCallback != null) a.fileCallback.onReceiveValue(null);
+                a.fileCallback = callback;
                 Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
                 pick.addCategory(Intent.CATEGORY_OPENABLE);
                 pick.setType("*/*");
                 try {
-                    startActivityForResult(Intent.createChooser(pick, "Attach"), PICK_FILE);
+                    a.startActivityForResult(Intent.createChooser(pick, "Attach"), PICK_FILE);
                 } catch (ActivityNotFoundException e) {
-                    fileCallback = null;
+                    a.fileCallback = null;
                     return false;
                 }
                 return true;
@@ -170,6 +318,13 @@ public class MainActivity extends Activity {
     /** Returns true if the intent carried an invite/server link that we opened. */
     private boolean handleIntent(Intent intent) {
         if (intent == null) return false;
+        String conv = intent.getStringExtra(KeepAlive.EXTRA_CONV);
+        if (conv != null) {
+            intent.removeExtra(KeepAlive.EXTRA_CONV);
+            hideSetup();
+            runJs("window.zephirOpen&&zephirOpen(" + JSONObject.quote(conv) + ")");
+            return false;
+        }
         if (Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
             return handleZephirUri(intent.getData());
         }
@@ -200,6 +355,15 @@ public class MainActivity extends Activity {
         return o;
     }
 
+    /** Server address of an invite link: everything before /j/ or /g/ (Zephir may live under a path). */
+    private static String serverOf(Uri u) {
+        String path = u.getPath() == null ? "" : u.getPath();
+        Matcher m = INVITE_RE.matcher(path);
+        String base = m.find() ? path.substring(0, m.start()) : path;
+        while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+        return originOf(u) + base;
+    }
+
     /** Remember the server this link belongs to and open it. */
     private void openLink(String url) {
         Uri u = Uri.parse(url);
@@ -207,7 +371,7 @@ public class MainActivity extends Activity {
             showSetup("That doesn't look like a Zephir link. It should start with https://");
             return;
         }
-        prefs.edit().putString("server", originOf(u)).apply();
+        prefs.edit().putString("server", serverOf(u)).apply();
         hideSetup();
         web.loadUrl(url);
     }
@@ -318,6 +482,7 @@ public class MainActivity extends Activity {
     }
 
     @SuppressWarnings("deprecation")
+    @android.annotation.SuppressLint("GestureBackNavigation") // Android 13+ uses the callback in onCreate
     @Override
     public void onBackPressed() {
         goBack();
@@ -325,14 +490,14 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (web != null) {
-            web.stopLoading();
-            web.clearCache(true);
-            web.clearFormData();
-            web.clearHistory();
-            root.removeView(web);
-            web.destroy();
-            web = null;
+        if (current == this) {
+            current = null;
+            foreground = false;
+            if (web != null) {
+                root.removeView(web);
+                if (KeepAlive.isWanted(this) && KeepAlive.canNotify(this)) ((MutableContextWrapper) web.getContext()).setBaseContext(getApplicationContext());
+                else destroyPage();
+            }
         }
         super.onDestroy();
     }

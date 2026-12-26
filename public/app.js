@@ -3,6 +3,8 @@
 
 import * as Z from './crypto.js';
 
+// Path Zephir is served under when it shares a public port ('' normally).
+const BASE = document.querySelector('meta[name="zephir-base"]')?.content || '';
 const DEFAULT_COLOR = '#00FF66';
 const MAX_FILE = 10 * 1024 * 1024;
 const COLOR_PRESETS = [
@@ -15,7 +17,7 @@ const S = {
   info: null, identity: null, me: null, socket: null, connectedOnce: false,
   users: new Map(), convs: new Map(), msgs: new Map(), unread: new Map(),
   badUsers: new Set(), warn: new Map(), active: null, publicUrl: '', funnel: null,
-  pendingFile: null, acked: new Set(), expect: null, online: false,
+  pendingFile: null, acked: new Set(), seen: new Set(), expect: null, online: false,
 };
 
 // ---------------------------------------------------------------------------
@@ -40,7 +42,7 @@ const appRoot = () => document.getElementById('app');
 function mount(...nodes) { const a = appRoot(); a.className = ''; a.replaceChildren(...nodes); }
 
 async function getJSON(url, body) {
-  const res = await fetch(url, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
+  const res = await fetch(BASE + url, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP_${res.status}`);
   return data;
@@ -81,6 +83,23 @@ function emit(event, payload) {
 const isAndroid = /Android/i.test(navigator.userAgent);
 const inApp = /ZephirApp/i.test(navigator.userAgent);
 
+// The Android app keeps this page connected off screen and rings for us.
+const native = window.ZephirNative || null;
+const onScreen = () => document.visibilityState === 'visible' && (!native || native.isForeground());
+
+/** Only the chat's name goes to the phone's notification, never the message. */
+function alertMessage(conv) {
+  if (native && !(onScreen() && S.active === conv.id)) native.notify(conv.id, convTitle(conv));
+}
+function shown() {
+  if (!onScreen() || !S.active) return;
+  native?.clear(S.active);
+  ackVisible();
+}
+window.zephirShown = shown;
+window.zephirWake = () => { if (S.socket && !S.socket.connected) S.socket.connect(); };
+window.zephirOpen = (id) => { if (S.convs.has(id)) openConv(id); };
+
 // ---------------------------------------------------------------------------
 // start
 
@@ -115,7 +134,7 @@ function screen(...kids) {
 }
 
 function parseInvite() {
-  const m = location.pathname.match(/^\/(j|g)\/([^/]+)\/?$/);
+  const m = location.pathname.slice(BASE.length).match(/^\/(j|g)\/([^/]+)\/?$/);
   if (!m) return null;
   const [token, fp] = decodeURIComponent(location.hash.slice(1)).split('.');
   if (!token) return null;
@@ -132,7 +151,7 @@ async function showJoin(inv) {
   } catch (e) {
     return mount(screen(
       h('h2', { class: 'danger', text: errText(e) }),
-      S.identity ? h('button', { class: 'btn big', text: 'Open Zephir', onclick: () => { history.replaceState(null, '', '/'); connect(); } }) : null
+      S.identity ? h('button', { class: 'btn big', text: 'Open Zephir', onclick: () => { history.replaceState(null, '', `${BASE}/`); connect(); } }) : null
     ));
   }
 
@@ -147,7 +166,7 @@ async function showJoin(inv) {
 
   const appHint = isAndroid && !inApp && S.info.apk ? h('div', { class: 'stack' },
     h('label', { class: 'lbl', text: 'On Android? Use the app' }),
-    h('a', { class: 'btn big ghost', href: '/Zephir.apk', style: { display: 'block', textAlign: 'center', textDecoration: 'none' }, text: '1 · Get Zephir.apk' }),
+    h('a', { class: 'btn big ghost', href: `${BASE}/Zephir.apk`, style: { display: 'block', textAlign: 'center', textDecoration: 'none' }, text: '1 · Get Zephir.apk' }),
     h('a', { class: 'btn big ghost', href: `zephir://join?u=${encodeURIComponent(location.href)}`, style: { display: 'block', textAlign: 'center', textDecoration: 'none' }, text: '2 · Open this invite in the app' }),
     h('div', { class: 'dim small', text: 'Or just continue here in the browser:' })
   ) : null;
@@ -165,7 +184,7 @@ async function showJoin(inv) {
       if (!S.identity) await Z.saveIdentity(identity);
       S.identity = identity;
       S.expect = { convId: res.convId, fp: inv.fp };
-      history.replaceState(null, '', '/');
+      history.replaceState(null, '', `${BASE}/`);
       connect(res.convId);
     } catch (e) {
       err.textContent = errText(e);
@@ -223,6 +242,7 @@ async function showOwnerSetup() {
 function connect(openConvId) {
   mount(screen(h('p', { class: 'dim', text: 'connecting…' })));
   const socket = window.io({
+    path: `${BASE}/socket.io`,
     transports: ['websocket', 'polling'],
     auth: async (cb) => {
       try {
@@ -239,7 +259,7 @@ function connect(openConvId) {
       mount(screen(
         h('h2', { class: 'danger', text: 'This device is not on this server' }),
         h('p', { class: 'mid', text: 'It was removed by the owner, or the server was reset. You need a new invite.' }),
-        h('button', { class: 'btn ghost', text: 'Forget this device', onclick: async () => { await Z.forgetIdentity(); location.href = '/'; } })
+        h('button', { class: 'btn ghost', text: 'Forget this device', onclick: async () => { await Z.forgetIdentity(); location.href = `${BASE}/`; } })
       ));
     } else if (!S.connectedOnce) {
       mount(screen(h('p', { class: 'warn', text: 'Server unreachable. Retrying…' })));
@@ -250,18 +270,20 @@ function connect(openConvId) {
   socket.on('connect', () => setOnline(true));
 
   socket.on('hello', async (d) => {
+    const missed = S.connectedOnce; // reconnecting: anything new arrived while we were away
     S.connectedOnce = true;
     S.me = d.me; S.publicUrl = d.publicUrl; S.funnel = d.funnel || null;
     S.users.clear(); S.convs.clear(); S.msgs.clear(); S.acked.clear();
     for (const u of d.users) await addUser(u);
     for (const c of d.convs) addConv(c);
     renderLayout();
-    for (const m of d.messages) await addMessage(m, { quiet: true });
+    for (const m of d.messages) await addMessage(m, { quiet: true, missed });
     if (S.expect) await checkExpected();
     const want = openConvId || S.active;
     if (want && S.convs.has(want)) openConv(want); else renderChat();
     openConvId = null;
     renderSide();
+    native?.ready();
   });
   socket.on('msg', (m) => addMessage(m));
   socket.on('timer', ({ id, convId, readAt, expiresAt }) => {
@@ -325,7 +347,7 @@ const convTitle = (c) => {
 // ---------------------------------------------------------------------------
 // messages (decrypted only into memory)
 
-async function addMessage(w, { quiet = false } = {}) {
+async function addMessage(w, { quiet = false, missed = false } = {}) {
   const conv = S.convs.get(w.convId);
   if (!conv) return;
   const box = S.msgs.get(w.convId);
@@ -349,15 +371,18 @@ async function addMessage(w, { quiet = false } = {}) {
     m.error = e.message === 'BAD_KEYS' ? 'sender keys failed verification - hidden' : 'could not verify this message - hidden';
   }
   box.set(m.id, m);
+  const isNew = !S.seen.has(m.id) && m.senderId !== S.me.id
+    && (!quiet || missed || (conv.type === 'dm' && m.readAt === null));
+  S.seen.add(m.id);
   if (S.active === m.convId) {
     appendMessage(m);
     ackVisible();
-  } else if (m.senderId !== S.me.id && !quiet) {
+  } else if (isNew) {
     S.unread.set(m.convId, (S.unread.get(m.convId) || 0) + 1);
-    renderSide();
-  } else if (m.senderId !== S.me.id && quiet && conv.type === 'dm' && m.readAt === null) {
-    S.unread.set(m.convId, (S.unread.get(m.convId) || 0) + 1);
+    if (!quiet) renderSide();
   }
+  // Opening the app shows waiting messages as badges; no need to ring for those.
+  if (isNew && (!quiet || missed || !onScreen())) alertMessage(conv);
   updateTitle();
 }
 
@@ -368,13 +393,15 @@ function dropMessage(convId, id) {
   if (m.file?.url) URL.revokeObjectURL(m.file.url);
   m.text = ''; m.file = null;
   box.delete(id);
+  S.seen.delete(id);
+  if (box.size === 0) native?.clear(convId);
   document.getElementById(`m-${id}`)?.remove();
   if (S.active === convId && box.size === 0) renderChat();
 }
 
 function ackVisible() {
   const c = S.convs.get(S.active);
-  if (!c || c.type !== 'dm' || document.visibilityState !== 'visible') return;
+  if (!c || c.type !== 'dm' || !onScreen()) return;
   const ids = [...S.msgs.get(c.id).values()]
     .filter((m) => m.senderId !== S.me.id && m.readAt === null && !S.acked.has(m.id) && !m.error)
     .map((m) => m.id);
@@ -382,7 +409,7 @@ function ackVisible() {
   ids.forEach((id) => S.acked.add(id));
   emit('read', { ids }).catch(() => ids.forEach((id) => S.acked.delete(id)));
 }
-document.addEventListener('visibilitychange', ackVisible);
+document.addEventListener('visibilitychange', shown);
 
 function ttlText(m, now = Date.now()) {
   if (m.expiresAt === null || m.expiresAt === undefined) return m.senderId === S.me.id ? 'UNREAD' : 'NEW';
@@ -457,6 +484,7 @@ function renderSide() {
 function openConv(id) {
   S.active = id;
   S.unread.delete(id);
+  if (onScreen()) native?.clear(id);
   $('#layout')?.classList.add('in-chat');
   renderSide();
   renderChat();
@@ -608,7 +636,7 @@ function modal(title, ...kids) {
 async function qrEl(text) {
   const box = h('div', { class: 'qr' });
   try {
-    const res = await fetch('/api/qr', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+    const res = await fetch(`${BASE}/api/qr`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
     const svg = new DOMParser().parseFromString(await res.text(), 'image/svg+xml').documentElement;
     if (svg.nodeName === 'svg') box.append(document.importNode(svg, true));
   } catch { box.textContent = 'QR unavailable'; }
@@ -773,7 +801,7 @@ function openSettings() {
     h('p', { class: 'dim small', text: `Key ID ${S.me.id.slice(0, 16).toUpperCase()}… Your private keys stay on this device. Messages are never saved on it.` }),
     h('div', { class: 'row' }, h('button', { class: 'btn danger', text: 'Forget this device', onclick: async () => {
       if (!confirm('Delete this device’s keys? You will need a new invite to come back.')) return;
-      await Z.forgetIdentity(); location.href = '/';
+      await Z.forgetIdentity(); location.href = `${BASE}/`;
     } })));
 }
 

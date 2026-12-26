@@ -5,6 +5,7 @@
 - **Group messages** vanish **10 minutes after they are sent**.
 - **Direct messages** vanish **10 minutes after the other person reads them**. Unread DMs are gone after 24 hours.
 - **Nothing is written to disk**: not on the server, not on the phone. Quit the server and every message is wiped.
+- **Alerts on Android**: sound, vibration and a notification that says who wrote, never what. The app stays connected by itself, with no Google push service. **Quit** in its ongoing notification stops it.
 - True-black terminal look, full emoji, and your own text colour.
 
 ## Install (Windows PC = the server)
@@ -29,7 +30,7 @@ Links and QR codes work while your PC and Zephir are running.
 ## How it works
 
 ```
- phone / browser ──HTTPS──> Tailscale Funnel ──> 127.0.0.1:18840  Zephir (Node)
+ phone / browser ──HTTPS──> Tailscale Funnel ──> 127.0.0.1:18842  Zephir (Node)
                                                   127.0.0.1:18841  owner page (this PC only)
 ```
 

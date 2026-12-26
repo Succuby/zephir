@@ -5,9 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#000000">
   <meta name="referrer" content="no-referrer">
+  <meta name="zephir-base" content="%BASE%">
   <title>Zephir</title>
-  <link rel="icon" href="/icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="icon" href="%BASE%/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="%BASE%/style.css">
 </head>
 <body>
   <div id="app" class="boot">
@@ -17,7 +18,7 @@
     </div>
   </div>
   <noscript><div class="center-card"><div class="logo">ZEPHIR://</div><p>Zephir needs JavaScript for end-to-end encryption.</p></div></noscript>
-  <script src="/socket.io/socket.io.min.js"></script>
-  <script type="module" src="/app.js"></script>
+  <script src="%BASE%/socket.io/socket.io.min.js"></script>
+  <script type="module" src="%BASE%/app.js"></script>
 </body>
 </html>
